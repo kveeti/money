@@ -13,15 +13,6 @@
         "aarch64-darwin"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-      patchedGo =
-        pkgs:
-        pkgs.go.overrideAttrs (_: {
-          version = "1.26.6";
-          src = pkgs.fetchurl {
-            url = "https://go.dev/dl/go1.26.6.src.tar.gz";
-            hash = "sha256-oHIcVMaIkBRI13rZs+x+p8R0cwdV/4kTgukuy5P/LLE=";
-          };
-        });
     in
     {
       packages = forAllSystems (
@@ -34,14 +25,14 @@
 
             pnpmDeps = pkgs.fetchPnpmDeps {
               inherit (finalAttrs) pname version src;
-              pnpm = pkgs.pnpm_10_latest;
-              fetcherVersion = 3;
-              hash = "sha256-raCssv83dQJozzDLporugZTqDyw6abJEkEgLfuGwx9s=";
+              pnpm = pkgs.pnpm;
+              fetcherVersion = 5;
+              hash = "sha256-TXjfsqb/sIjf+2GACkEQedMXFkS5sd/E4US/xNbFMuE=";
             };
 
             nativeBuildInputs = [
               pkgs.nodejs_24
-              pkgs.pnpm_10_latest
+              pkgs.pnpm
               pkgs.pnpmConfigHook
             ];
 
@@ -66,7 +57,7 @@
             cp -r ${frontend} $out/webdist
           '';
 
-          app = (pkgs.buildGoModule.override { go = patchedGo pkgs; }) {
+          app = pkgs.buildGoModule {
             pname = "money";
             version = "0.0.1";
             src = appSource;
@@ -104,14 +95,14 @@
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = [
-            (patchedGo pkgs)
+            pkgs.go
 
             pkgs.postgresql_18
             pkgs.openssl
             pkgs.curl
 
             pkgs.nodejs_24
-            pkgs.pnpm_10_latest
+            pkgs.pnpm
             pkgs.gnumake
             pkgs.playwright-driver.browsers
           ];
