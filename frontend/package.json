@@ -8,8 +8,6 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "e2e": "playwright test",
-    "e2e:production": "playwright test --config=playwright.production.config.ts",
-    "e2e:server": "exec ../scripts/e2e-server.sh",
     "preview": "vite preview",
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",

@@ -1,6 +1,8 @@
 import { expect, test } from "@playwright/test";
 
-test.use({ baseURL: "http://127.0.0.1:3001" });
+import { viteURL } from "../helpers";
+
+test.use({ baseURL: viteURL });
 
 test("inbox filters use amount, date, and account sections", async ({
   page,

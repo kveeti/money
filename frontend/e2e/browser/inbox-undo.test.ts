@@ -1,7 +1,9 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
 
+import { viteURL } from "../helpers";
+
 test.use({
-  baseURL: "http://127.0.0.1:3001",
+  baseURL: viteURL,
   viewport: { width: 390, height: 844 },
 });
 

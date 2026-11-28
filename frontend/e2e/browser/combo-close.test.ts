@@ -1,6 +1,8 @@
 import { expect, test, type Page } from "@playwright/test";
 
-test.use({ baseURL: "http://127.0.0.1:3001" });
+import { viteURL } from "../helpers";
+
+test.use({ baseURL: viteURL });
 
 const buckets = ["Restaurants", "Groceries"].map((name, index) => ({
   id: `b${index + 1}`,

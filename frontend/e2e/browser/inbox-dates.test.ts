@@ -1,5 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 
+import { viteURL } from "../helpers";
+
 const source = {
   id: "source",
   date: "2001-07-01",
@@ -42,7 +44,7 @@ async function mockInbox(page: Page, date = source.date) {
 
 test.describe("date-only values west of UTC", () => {
   test.use({
-    baseURL: "http://127.0.0.1:3001",
+    baseURL: viteURL,
     timezoneId: "America/Los_Angeles",
   });
 
@@ -70,7 +72,7 @@ test.describe("date-only values west of UTC", () => {
 
 test.describe("date-only values on a skipped local day", () => {
   test.use({
-    baseURL: "http://127.0.0.1:3001",
+    baseURL: viteURL,
     timezoneId: "Pacific/Apia",
   });
 

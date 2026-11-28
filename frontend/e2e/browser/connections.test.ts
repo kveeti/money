@@ -1,6 +1,8 @@
 import { expect, test } from "@playwright/test";
 
-test.use({ baseURL: "http://127.0.0.1:3001" });
+import { viteURL } from "../helpers";
+
+test.use({ baseURL: viteURL });
 
 test("accounts sharing an IBAN use one bucket mapping", async ({ page }) => {
   await page.route("**/api/v1/currencies", (route) =>

@@ -7,7 +7,7 @@ export default defineConfig({
   timeout: 20_000,
   use: {
     ...devices["iPhone 13"],
-    baseURL: "http://127.0.0.1:8200",
+    baseURL: process.env.E2E_URL,
     locale: "en-US",
     timezoneId: "Europe/Helsinki",
     trace: "retain-on-failure",
@@ -24,11 +24,4 @@ export default defineConfig({
       },
     },
   ],
-  webServer: {
-    command: "pnpm run build && DEV_VITE_URL= pnpm run e2e:server",
-    url: "http://127.0.0.1:8200/api/health",
-    reuseExistingServer: false,
-    timeout: 60_000,
-    gracefulShutdown: { signal: "SIGTERM", timeout: 10_000 },
-  },
 });

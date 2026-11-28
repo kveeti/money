@@ -1,5 +1,7 @@
 import { expect, type Page, type TestInfo } from "@playwright/test";
 
+export const viteURL = process.env.E2E_VITE_URL;
+
 export const nordeaHeader =
   "date,occurred_at,amount,currency,counterparty,note\n";
 
