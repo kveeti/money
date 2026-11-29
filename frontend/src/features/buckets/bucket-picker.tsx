@@ -37,6 +37,7 @@ type PickerGroup = { id: string; name: string; items: PickerItem[] };
 
 export function BucketPicker(props: {
   className?: string;
+  disabled?: boolean;
   kinds: BucketKind[];
   createKinds?: BucketKind[];
   value?: Bucket | null;
@@ -112,6 +113,7 @@ export function BucketPicker(props: {
 
   return (
     <Combobox.Root<PickerItem>
+      disabled={props.disabled}
       items={groups}
       value={null}
       open={open}

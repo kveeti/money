@@ -10,6 +10,7 @@ export interface EnableBankingAccount {
   currency: string;
   bucket_id?: string;
   bucket_name?: string;
+  synced_to?: string;
 }
 
 export interface EnableBankingConnection {
@@ -37,11 +38,24 @@ export function useEnableBankingConnections(enabled = true) {
 }
 
 export function useEnableBankingSyncStatus(enabled = true) {
+  const queryClient = useQueryClient();
   return useQuery({
     queryKey: enableBankingKeys.syncStatus,
     enabled,
-    queryFn: () =>
-      api<{ syncing: boolean }>("/api/v1/enablebanking/sync-status"),
+    queryFn: async () => {
+      const wasSyncing = queryClient.getQueryData<{ syncing: boolean }>(
+        enableBankingKeys.syncStatus,
+      )?.syncing;
+      const status = await api<{ syncing: boolean }>(
+        "/api/v1/enablebanking/sync-status",
+      );
+      if (wasSyncing && !status.syncing) {
+        void queryClient.invalidateQueries({
+          queryKey: enableBankingKeys.connections,
+        });
+      }
+      return status;
+    },
     refetchInterval: (query) => (query.state.data?.syncing ? 800 : false),
   });
 }
@@ -100,13 +114,20 @@ export function useMapEnableBankingAccount() {
 export function useSyncEnableBankingAccounts() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (accounts: { connectionId: string; accountUid: string }[]) =>
+    mutationFn: (
+      accounts: {
+        connectionId: string;
+        accountUid: string;
+        dateFrom?: string;
+      }[],
+    ) =>
       api<{ batch_ids: string[] }>("/api/v1/enablebanking/sync", {
         method: "POST",
         body: JSON.stringify({
           accounts: accounts.map((account) => ({
             connection_id: account.connectionId,
             account_uid: account.accountUid,
+            date_from: account.dateFrom,
           })),
         }),
       }),

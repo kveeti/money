@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -379,6 +380,95 @@ func TestSyncEnableBankingUsesUpdatedAccountUIDAfterReauthorization(t *testing.T
 	require.Equal(t, int32(2), requests.Load())
 }
 
+func TestSyncEnableBankingFromCustomDateUsesExistingWorkerAndDedupe(t *testing.T) {
+	today := time.Now().UTC().Format(time.DateOnly)
+	dates := []string{time.Now().UTC().AddDate(0, 0, -100).Format(time.DateOnly), "2019-01-02", today, today}
+	var requests atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		index := int(requests.Add(1)) - 1
+		require.Less(t, index, len(dates))
+		require.Equal(t, dates[index], r.URL.Query().Get("date_from"))
+		require.Equal(t, "longest", r.URL.Query().Get("strategy"))
+		_, _ = w.Write([]byte(`{"transactions":[{"transaction_amount":{"currency":"EUR","amount":"12.34"},"credit_debit_indicator":"DBIT","booking_date":"` + today + `","status":"BOOK"}]} `))
+	}))
+	defer provider.Close()
+	app, syncer, integrationID, _ := newEnableBankingSyncTest(t, provider.URL)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	syncer.Start(ctx)
+
+	for index, date := range dates[:3] {
+		response := authed(t, app, http.MethodPost, "/api/v1/enablebanking/sync", map[string]any{
+			"accounts": []map[string]string{{"connection_id": integrationID, "account_uid": "account", "date_from": date}},
+		})
+		require.Equal(t, http.StatusAccepted, response.StatusCode)
+		var result struct {
+			BatchIDs []string `json:"batch_ids"`
+		}
+		require.NoError(t, json.NewDecoder(response.Body).Decode(&result))
+		report := waitImport(t, app, result.BatchIDs[0])
+		if index == 0 {
+			require.Equal(t, 1, report.Imported)
+		} else {
+			require.Zero(t, report.Imported)
+			require.Equal(t, 1, report.Duplicates)
+		}
+	}
+	waitImport(t, app, enqueueEnableBankingSync(t, app, integrationID))
+	require.Equal(t, int32(4), requests.Load())
+}
+
+func TestFailedEnableBankingCustomSyncKeepsLastSuccessfulPosition(t *testing.T) {
+	var requests atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch requests.Add(1) {
+		case 1:
+		case 2:
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"error":"WRONG_TRANSACTIONS_PERIOD","message":"date not available"}`))
+			return
+		default:
+			require.Equal(t, time.Now().UTC().AddDate(0, 0, -2).Format(time.DateOnly), r.URL.Query().Get("date_from"))
+		}
+		_, _ = w.Write([]byte(`{"transactions":[]}`))
+	}))
+	defer provider.Close()
+	app, syncer, integrationID, _ := newEnableBankingSyncTest(t, provider.URL)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	syncer.Start(ctx)
+	waitImport(t, app, enqueueEnableBankingSync(t, app, integrationID))
+	response := authed(t, app, http.MethodPost, "/api/v1/enablebanking/sync", map[string]any{
+		"accounts": []map[string]string{{
+			"connection_id": integrationID, "account_uid": "account", "date_from": time.Now().UTC().Format(time.DateOnly),
+		}},
+	})
+	require.Equal(t, http.StatusAccepted, response.StatusCode)
+	var result struct {
+		BatchIDs []string `json:"batch_ids"`
+	}
+	require.NoError(t, json.NewDecoder(response.Body).Decode(&result))
+	report := waitFailedImport(t, app, result.BatchIDs[0])
+	require.Contains(t, report.Error, "date not available")
+	waitImport(t, app, enqueueEnableBankingSync(t, app, integrationID))
+	require.Equal(t, int32(3), requests.Load())
+}
+
+func TestSyncEnableBankingRejectsInvalidCustomDateBeforeQueuing(t *testing.T) {
+	provider := httptest.NewServer(http.NotFoundHandler())
+	defer provider.Close()
+	app, _, integrationID, _ := newEnableBankingSyncTest(t, provider.URL)
+	for _, date := range []string{"not-a-date", "2026-02-30", time.Now().UTC().AddDate(0, 0, 1).Format(time.DateOnly)} {
+		response := authed(t, app, http.MethodPost, "/api/v1/enablebanking/sync", map[string]any{
+			"accounts": []map[string]string{{"connection_id": integrationID, "account_uid": "account", "date_from": date}},
+		})
+		require.Equal(t, http.StatusBadRequest, response.StatusCode)
+	}
+	var jobs int
+	require.NoError(t, app.d.Users.QueryRow("select count(*) from enable_banking_syncs where integration_id=$1", integrationID).Scan(&jobs))
+	require.Zero(t, jobs)
+}
+
 func TestInitialEnableBankingSyncUsesLongestFromTwoYearsAgo(t *testing.T) {
 	var requests atomic.Int32
 	dateTo := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
@@ -419,6 +509,12 @@ func TestSyncEnableBankingRejectsSecondActiveSync(t *testing.T) {
 	enqueueEnableBankingSync(t, app, integrationID)
 
 	response := authed(t, app, http.MethodPost, "/api/v1/enablebanking/connections/"+integrationID+"/accounts/account/sync", nil)
+	require.Equal(t, http.StatusConflict, response.StatusCode)
+	response = authed(t, app, http.MethodPost, "/api/v1/enablebanking/sync", map[string]any{
+		"accounts": []map[string]string{{
+			"connection_id": integrationID, "account_uid": "account", "date_from": "2019-01-02",
+		}},
+	})
 	require.Equal(t, http.StatusConflict, response.StatusCode)
 }
 
@@ -488,7 +584,7 @@ func TestSyncEnableBankingDoesNotRetryPermanentErrors(t *testing.T) {
 	}
 }
 
-func TestEnableBankingSyncDateFromIsAlwaysClampedToTwoYears(t *testing.T) {
+func TestEnableBankingSyncOverlapStaysInLastSuccessfulRangeAfterReauthorization(t *testing.T) {
 	provider := httptest.NewServer(http.NotFoundHandler())
 	defer provider.Close()
 	app, _, integrationID, _ := newEnableBankingSyncTest(t, provider.URL)
@@ -525,6 +621,8 @@ func TestEnableBankingSyncDateFromIsAlwaysClampedToTwoYears(t *testing.T) {
 	firstDateTo := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
 	firstBatch := enqueue(firstDateTo)
 	require.Equal(t, firstDateTo.AddDate(-2, 0, 0), dateFrom(firstBatch))
+	_, err := app.d.Users.Exec("update enable_banking_syncs set date_from = '2022-01-01' where batch_id = $1", firstBatch)
+	require.NoError(t, err)
 	complete(firstBatch, time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC))
 
 	clampedBatch := enqueue(firstDateTo)
@@ -536,16 +634,65 @@ func TestEnableBankingSyncDateFromIsAlwaysClampedToTwoYears(t *testing.T) {
 	require.Equal(t, firstDateTo.AddDate(0, 0, -2), dateFrom(incrementalBatch))
 	complete(incrementalBatch, laterDateTo)
 
-	_, err := app.d.Users.Exec("update bank_integrations set updated_at = now() where id = $1", integrationID)
+	_, err = app.d.Users.Exec("update bank_integrations set updated_at = now() where id = $1", integrationID)
 	require.NoError(t, err)
 	postReauthorizationDateTo := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	postReauthorizationBatch := enqueue(postReauthorizationDateTo)
-	require.Equal(t, postReauthorizationDateTo.AddDate(-2, 0, 0), dateFrom(postReauthorizationBatch))
+	require.Equal(t, laterDateTo.AddDate(0, 0, -2), dateFrom(postReauthorizationBatch))
 	complete(postReauthorizationBatch, postReauthorizationDateTo)
 
 	nextDateTo := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	nextBatch := enqueue(nextDateTo)
 	require.Equal(t, postReauthorizationDateTo.AddDate(0, 0, -2), dateFrom(nextBatch))
+}
+
+func TestEnableBankingSyncResumesAccountAfterReconnect(t *testing.T) {
+	var requestedDates []string
+	var mu sync.Mutex
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requestedDates = append(requestedDates, r.URL.Query().Get("date_from"))
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"transactions":[]}`))
+	}))
+	defer provider.Close()
+	app, syncer, integrationID, _ := newEnableBankingSyncTest(t, provider.URL)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	syncer.Start(ctx)
+	waitImport(t, app, enqueueEnableBankingSync(t, app, integrationID))
+
+	var userID string
+	require.NoError(t, app.d.Users.QueryRow("select user_id from bank_integrations where id=$1", integrationID).Scan(&userID))
+	require.NoError(t, app.d.DeleteBankIntegration(t.Context(), userID, integrationID, enableBankingProvider))
+	reconnectedID := data.NewPrivateID()
+	iban := "FI2112345600000785"
+	saved, err := json.Marshal(enableBankingData{
+		SessionID: "new-session", Bank: "Test", Country: "FI", PSUType: "personal",
+		Accounts: []enableBankingAccount{{UID: "new-account", IdentificationHash: "account-hash", IBAN: iban, Currency: "EUR"}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, app.d.CreateBankIntegration(t.Context(), data.BankIntegration{
+		ID: reconnectedID, UserID: userID, Provider: enableBankingProvider, Data: saved,
+	}, []string{iban}))
+
+	today := time.Now().UTC()
+	response := authed(t, app, http.MethodGet, "/api/v1/enablebanking/connections", nil)
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	var connections []struct {
+		Accounts []struct {
+			SyncedTo string `json:"synced_to"`
+		} `json:"accounts"`
+	}
+	require.NoError(t, json.NewDecoder(response.Body).Decode(&connections))
+	require.Len(t, connections, 1)
+	require.Equal(t, today.Format(time.DateOnly), connections[0].Accounts[0].SyncedTo)
+
+	waitImport(t, app, enqueueEnableBankingAccountSync(t, app, reconnectedID, "new-account"))
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, requestedDates, 2)
+	require.Equal(t, today.AddDate(0, 0, -2).Format(time.DateOnly), requestedDates[1])
 }
 
 func TestSyncEnableBankingSkipsMalformedRows(t *testing.T) {

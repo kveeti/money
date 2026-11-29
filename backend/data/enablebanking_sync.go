@@ -17,6 +17,7 @@ const EnableBankingSource = "enable_banking"
 
 var (
 	ErrBankSyncInProgress           = errors.New("bank account sync is already in progress")
+	ErrBankSyncDate                 = errors.New("sync date must be a valid date no later than today")
 	ErrBankSyncNotFound             = errors.New("bank sync job not found")
 	ErrBankSyncAccountNotFound      = errors.New("bank account not found")
 	ErrBankSyncDuplicateAccount     = errors.New("bank account was selected more than once")
@@ -27,6 +28,7 @@ type EnableBankingSyncTarget struct {
 	IntegrationID string `json:"integration_id"`
 	AccountUID    string `json:"account_uid,omitempty"`
 	AllAccounts   bool   `json:"all_accounts,omitempty"`
+	DateFrom      string `json:"date_from,omitempty"`
 }
 
 type EnableBankingSyncJob struct {
@@ -55,6 +57,35 @@ func (d *Data) HasActiveEnableBankingSyncs(ctx context.Context, userID string) (
 	return active, err
 }
 
+func (d *Data) EnableBankingSyncedTo(ctx context.Context, userID string) (map[string]time.Time, error) {
+	rows, err := d.db.QueryContext(ctx, `
+		select distinct on (sync.identification_hash)
+			sync.identification_hash,
+			sync.date_to
+		from enable_banking_syncs sync
+		join bank_integrations integration
+		  on integration.id = sync.integration_id
+		 and integration.user_id = $1
+		 and integration.provider = $2
+		where sync.completed_at is not null
+		order by sync.identification_hash, sync.completed_at desc, sync.batch_id desc
+	`, userID, EnableBankingSource)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	syncedTo := map[string]time.Time{}
+	for rows.Next() {
+		var hash string
+		var date time.Time
+		if err := rows.Scan(&hash, &date); err != nil {
+			return nil, err
+		}
+		syncedTo[hash] = date
+	}
+	return syncedTo, rows.Err()
+}
+
 // EnqueueEnableBankingSyncs resolves saved bank accounts and their mapped
 // buckets, validates the full selection, and creates every sync job atomically.
 func (d *Data) EnqueueEnableBankingSyncs(ctx context.Context, userID string, targets []EnableBankingSyncTarget, dateTo time.Time) ([]string, error) {
@@ -68,6 +99,12 @@ func (d *Data) EnqueueEnableBankingSyncs(ctx context.Context, userID string, tar
 	seen := make(map[string]bool, len(targets))
 	integrations := make(map[string]bool, len(targets))
 	for _, target := range targets {
+		if target.DateFrom != "" {
+			dateFrom, err := time.Parse(time.DateOnly, target.DateFrom)
+			if err != nil || dateFrom.After(dateTo.UTC()) {
+				return nil, ErrBankSyncDate
+			}
+		}
 		if target.IntegrationID == "" || target.AllAccounts != allAccounts || (!allAccounts && target.AccountUID == "") {
 			return nil, ErrIntegrationAccount
 		}
@@ -90,20 +127,22 @@ func (d *Data) EnqueueEnableBankingSyncs(ctx context.Context, userID string, tar
 			select
 				target.integration_id,
 				target.account_uid,
+				target.date_from,
 				raw_target.ordinality as request_ordinality
 			from jsonb_array_elements($3::jsonb) with ordinality as raw_target(value, ordinality)
 			cross join lateral jsonb_to_record(raw_target.value) as target(
 				integration_id uuid,
 				account_uid text,
-				all_accounts boolean
+				all_accounts boolean,
+				date_from date
 			)
 		), owned_integrations as materialized (
 			select
 				requested.request_ordinality,
 				requested.account_uid as requested_account_uid,
+				requested.date_from as requested_date_from,
 				integration.id,
-				integration.data,
-				integration.updated_at
+				integration.data
 			from requested
 			join bank_integrations integration
 			  on integration.id = requested.integration_id
@@ -116,7 +155,7 @@ func (d *Data) EnqueueEnableBankingSyncs(ctx context.Context, userID string, tar
 				raw_account.ordinality as account_ordinality,
 				integration.id as integration_id,
 				integration.data->>'bank' as bank,
-				integration.updated_at,
+				integration.requested_date_from,
 				account.uid as account_uid,
 				account.identification_hash,
 				account.iban
@@ -166,19 +205,23 @@ func (d *Data) EnqueueEnableBankingSyncs(ctx context.Context, userID string, tar
 			select
 				uuidv7() as batch_id,
 				account.*,
-				greatest(
-					coalesce(
+				coalesce(
+					account.requested_date_from,
+					greatest(
 						(
-							select max(previous.date_to) - 2
+							select greatest(previous.date_from, previous.date_to - 2)
 							from enable_banking_syncs previous
-							where previous.integration_id = account.integration_id
-							  and previous.identification_hash = account.identification_hash
+							join bank_integrations previous_integration
+							  on previous_integration.id = previous.integration_id
+							 and previous_integration.user_id = $1
+							 and previous_integration.provider = $2
+							where previous.identification_hash = account.identification_hash
 							  and previous.completed_at is not null
-							  and previous.completed_at >= account.updated_at
+							order by previous.completed_at desc, previous.batch_id desc
+							limit 1
 						),
 						($5::date - interval '2 years')::date
-					),
-					($5::date - interval '2 years')::date
+					)
 				) as date_from
 			from mapped_accounts account
 			cross join valid_selection selection

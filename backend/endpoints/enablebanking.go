@@ -243,6 +243,10 @@ func HandleListEnableBankingConnections(s *state.State, getUserID GetUserID) Han
 		if err != nil {
 			return NewUnexpectedErr("list buckets: %w", err)
 		}
+		syncedTo, err := s.Data.EnableBankingSyncedTo(r.Context(), userID)
+		if err != nil {
+			return NewUnexpectedErr("list bank sync positions: %w", err)
+		}
 		bucketByIBAN := map[string]data.Bucket{}
 		for _, bucket := range buckets {
 			if bucket.IBAN != nil && bucket.ActiveBankIntegrationID != nil {
@@ -261,6 +265,9 @@ func HandleListEnableBankingConnections(s *state.State, getUserID GetUserID) Han
 				if bucket, ok := bucketByIBAN[account.IBAN]; ok && bucket.ActiveBankIntegrationID != nil && *bucket.ActiveBankIntegrationID == integration.ID {
 					accounts[i]["bucket_id"] = bucket.ID
 					accounts[i]["bucket_name"] = bucket.Name
+				}
+				if date, ok := syncedTo[account.IdentificationHash]; ok {
+					accounts[i]["synced_to"] = date.Format(time.DateOnly)
 				}
 			}
 			out = append(out, JSON{"id": integration.ID, "bank": saved.Bank, "country": saved.Country, "psu_type": saved.PSUType, "expires_at": saved.ExpiresAt, "accounts": accounts})
@@ -389,6 +396,7 @@ func HandleSyncSelectedEnableBankingAccounts(s *state.State, getUserID GetUserID
 			Accounts []struct {
 				ConnectionID string `json:"connection_id"`
 				AccountUID   string `json:"account_uid"`
+				DateFrom     string `json:"date_from,omitempty"`
 			} `json:"accounts"`
 		}
 		if json.NewDecoder(r.Body).Decode(&body) != nil || len(body.Accounts) == 0 {
@@ -400,6 +408,7 @@ func HandleSyncSelectedEnableBankingAccounts(s *state.State, getUserID GetUserID
 			targets[i] = data.EnableBankingSyncTarget{
 				IntegrationID: selected.ConnectionID,
 				AccountUID:    selected.AccountUID,
+				DateFrom:      selected.DateFrom,
 			}
 		}
 		batchIDs, err := s.Data.EnqueueEnableBankingSyncs(r.Context(), userID, targets, time.Now().UTC())
@@ -443,7 +452,7 @@ func mapBankSyncError(err error) error {
 		return NewErr(err.Error(), http.StatusConflict)
 	case errors.Is(err, data.ErrIntegrationNotFound), errors.Is(err, data.ErrBankSyncAccountNotFound):
 		return NewErr(err.Error(), http.StatusNotFound)
-	case errors.Is(err, data.ErrIntegrationAccount), errors.Is(err, data.ErrBankSyncDuplicateAccount):
+	case errors.Is(err, data.ErrIntegrationAccount), errors.Is(err, data.ErrBankSyncDuplicateAccount), errors.Is(err, data.ErrBankSyncDate):
 		return NewErr(err.Error(), http.StatusBadRequest)
 	default:
 		return NewUnexpectedErr("queue bank sync: %w", err)

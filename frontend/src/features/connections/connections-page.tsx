@@ -6,6 +6,7 @@ import { useBucketsQuery } from "../../api/buckets";
 import {
   useDeleteEnableBankingConnection,
   useEnableBankingConnections,
+  useEnableBankingSyncStatus,
   useMapEnableBankingAccount,
   useSyncEnableBankingAccounts,
   type EnableBankingAccount,
@@ -13,10 +14,17 @@ import {
 } from "../../api/enablebanking";
 import { Button } from "../../ui/button/button";
 import { Checkbox } from "../../ui/checkbox/checkbox";
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogPopup,
+  DialogTitle,
+} from "../../ui/dialog/dialog";
 import { Field } from "../../ui/input/field";
 import { Input } from "../../ui/input/input";
 import { Select } from "../../ui/input/select";
 import { BucketPicker } from "../buckets/bucket-picker";
+import { useI18n } from "../i18n/use-i18n";
 
 const connectSchema = v.object({
   country: v.pipe(v.string(), v.length(2, "Use a two-letter country code")),
@@ -26,15 +34,19 @@ const connectSchema = v.object({
 
 export default function ConnectionsPage() {
   const connections = useEnableBankingConnections();
+  const syncStatus = useEnableBankingSyncStatus();
   const sync = useSyncEnableBankingAccounts();
+  const isSyncing = sync.isPending || syncStatus.data?.syncing === true;
   const selectAllId = useId();
   const [deselected, setDeselected] = useState(() => new Set<string>());
   const feeds = (connections.data ?? []).flatMap((connection) =>
-    connection.accounts.map((account) => ({
-      connectionId: connection.id,
-      account,
-      key: `${connection.id}:${account.uid}`,
-    })),
+    connection.accounts
+      .filter((account) => account.bucket_id)
+      .map((account) => ({
+        connectionId: connection.id,
+        account,
+        key: `${connection.id}:${account.uid}`,
+      })),
   );
   const selectedFeeds = feeds.filter((feed) => !deselected.has(feed.key));
   const allSelected = feeds.length > 0 && selectedFeeds.length === feeds.length;
@@ -53,6 +65,7 @@ export default function ConnectionsPage() {
             <div className="flex items-center gap-4">
               <Checkbox
                 id={selectAllId}
+                disabled={isSyncing}
                 checked={allSelected}
                 indeterminate={someSelected}
                 onCheckedChange={() =>
@@ -68,8 +81,9 @@ export default function ConnectionsPage() {
               </label>
               <Button
                 type="button"
+                disabled={isSyncing || selectedFeeds.length === 0}
                 onClick={() => {
-                  if (sync.isPending) return;
+                  if (isSyncing) return;
                   sync.mutate(
                     selectedFeeds.map((feed) => ({
                       connectionId: feed.connectionId,
@@ -95,7 +109,9 @@ export default function ConnectionsPage() {
             <Connection
               key={connection.id}
               connection={connection}
+              isSyncing={isSyncing}
               isSelected={(account) =>
+                Boolean(account.bucket_id) &&
                 !deselected.has(`${connection.id}:${account.uid}`)
               }
               onSelectedChange={(account, selected) => {
@@ -177,6 +193,7 @@ function ConnectForm() {
 
 function Connection(props: {
   connection: EnableBankingConnection;
+  isSyncing: boolean;
   isSelected: (account: EnableBankingAccount) => boolean;
   onSelectedChange: (account: EnableBankingAccount, selected: boolean) => void;
 }) {
@@ -212,6 +229,7 @@ function Connection(props: {
             key={iban}
             connection={props.connection}
             accounts={accounts}
+            isSyncing={props.isSyncing}
             isSelected={props.isSelected}
             onSelectedChange={props.onSelectedChange}
           />
@@ -235,13 +253,96 @@ function Connection(props: {
   );
 }
 
+function AccountSyncFromButton(props: {
+  connectionId: string;
+  account: EnableBankingAccount;
+  isSyncing: boolean;
+}) {
+  const [isOpen, setIsOpen] = useState(false);
+  const sync = useSyncEnableBankingAccounts();
+  const defaultFrom = new Date();
+  defaultFrom.setUTCFullYear(defaultFrom.getUTCFullYear() - 2);
+
+  return (
+    <>
+      <Button
+        type="button"
+        variant="ghost"
+        disabled={!props.account.bucket_id || props.isSyncing}
+        className="shrink-0"
+        onClick={() => {
+          sync.reset();
+          setIsOpen(true);
+        }}
+      >
+        Sync from…
+      </Button>
+      <Dialog open={isOpen} onOpenChange={setIsOpen}>
+        <DialogBackdrop className="bg-black/30" />
+        <DialogPopup className="start-1/2 top-1/2 w-[min(24rem,calc(100vw-1rem))] -translate-y-1/2 gap-4 p-6 text-gray-900">
+          <DialogTitle className="text-lg font-medium">Sync from…</DialogTitle>
+          <form
+            className="flex flex-col gap-4"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (sync.isPending || props.isSyncing) return;
+              const form = new FormData(event.currentTarget);
+              sync.mutate(
+                [
+                  {
+                    connectionId: props.connectionId,
+                    accountUid: props.account.uid,
+                    dateFrom: String(form.get("date_from")),
+                  },
+                ],
+                { onSuccess: () => setIsOpen(false) },
+              );
+            }}
+          >
+            <Field label="From">
+              <Input
+                name="date_from"
+                type="date"
+                disabled={props.isSyncing || sync.isPending}
+                required
+                defaultValue={defaultFrom.toISOString().slice(0, 10)}
+                max={new Date().toISOString().slice(0, 10)}
+              />
+            </Field>
+            {sync.isError && (
+              <p className="text-danger-fg">{sync.error.message}</p>
+            )}
+            <div className="flex justify-end gap-3">
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={() => setIsOpen(false)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                disabled={sync.isPending || props.isSyncing}
+              >
+                Sync
+              </Button>
+            </div>
+          </form>
+        </DialogPopup>
+      </Dialog>
+    </>
+  );
+}
+
 function AccountGroup(props: {
   connection: EnableBankingConnection;
   accounts: EnableBankingAccount[];
+  isSyncing: boolean;
   isSelected: (account: EnableBankingAccount) => boolean;
   onSelectedChange: (account: EnableBankingAccount, selected: boolean) => void;
 }) {
   const account = props.accounts[0];
+  const { f } = useI18n();
   const buckets = useBucketsQuery();
   const map = useMapEnableBankingAccount();
   const mapped = buckets.data?.find(
@@ -259,47 +360,71 @@ function AccountGroup(props: {
             {props.accounts.map((feed, index) => {
               const id = `${checkboxId}-${index}`;
               return (
-                <li key={feed.uid} className="flex items-center gap-3">
-                  <Checkbox
-                    id={id}
-                    checked={props.isSelected(feed)}
-                    onCheckedChange={(checked) =>
-                      props.onSelectedChange(feed, checked)
-                    }
+                <li
+                  key={feed.uid}
+                  className="flex items-center justify-between gap-3"
+                >
+                  <div className="flex min-w-0 items-center gap-3">
+                    <Checkbox
+                      id={id}
+                      disabled={!feed.bucket_id || props.isSyncing}
+                      checked={props.isSelected(feed)}
+                      onCheckedChange={(checked) =>
+                        props.onSelectedChange(feed, checked)
+                      }
+                    />
+                    <label
+                      className="cursor-pointer text-base text-gray-700"
+                      htmlFor={id}
+                    >
+                      {feed.currency}
+                      {feed.synced_to &&
+                        ` · Synced to ${f.dateOnly(feed.synced_to)}`}
+                    </label>
+                  </div>
+                  <AccountSyncFromButton
+                    connectionId={props.connection.id}
+                    account={feed}
+                    isSyncing={props.isSyncing}
                   />
-                  <label
-                    className="cursor-pointer text-base text-gray-700"
-                    htmlFor={id}
-                  >
-                    {feed.currency}
-                  </label>
                 </li>
               );
             })}
           </ul>
         </>
       ) : (
-        <div className="flex items-start gap-3">
-          <Checkbox
-            id={checkboxId}
-            className="mt-0.5"
-            checked={props.isSelected(account)}
-            onCheckedChange={(checked) =>
-              props.onSelectedChange(account, checked)
-            }
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex min-w-0 items-start gap-3">
+            <Checkbox
+              id={checkboxId}
+              disabled={!account.bucket_id || props.isSyncing}
+              className="mt-0.5"
+              checked={props.isSelected(account)}
+              onCheckedChange={(checked) =>
+                props.onSelectedChange(account, checked)
+              }
+            />
+            <label className="min-w-0 cursor-pointer" htmlFor={checkboxId}>
+              <span className="block font-medium">
+                {account.name || account.iban}
+              </span>
+              <span className="block text-base text-gray-700">
+                {account.iban} · {account.currency}
+                {account.synced_to &&
+                  ` · Synced to ${f.dateOnly(account.synced_to)}`}
+              </span>
+            </label>
+          </div>
+          <AccountSyncFromButton
+            connectionId={props.connection.id}
+            account={account}
+            isSyncing={props.isSyncing}
           />
-          <label className="min-w-0 cursor-pointer" htmlFor={checkboxId}>
-            <span className="block font-medium">
-              {account.name || account.iban}
-            </span>
-            <span className="block text-base text-gray-700">
-              {account.iban} · {account.currency}
-            </span>
-          </label>
         </div>
       )}
       <div className="mt-3">
         <BucketPicker
+          disabled={props.isSyncing || map.isPending}
           kinds={["asset", "liability"]}
           createKinds={["asset", "liability"]}
           placeholder="Map to an account"
